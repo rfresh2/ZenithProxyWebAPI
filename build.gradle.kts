@@ -32,7 +32,7 @@ repositories {
 
 dependencies {
     zenithProxy("com.zenith:ZenithProxy:$mc-SNAPSHOT")
-    shade("io.javalin:javalin:7.2.3")
+    shade("io.javalin:javalin:7.3.0")
 }
 
 tasks {
