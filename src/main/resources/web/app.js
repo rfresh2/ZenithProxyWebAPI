@@ -7,82 +7,49 @@ const state = {
     nextLogIndex: 0,
     socket: null,
     reconnectHandle: null,
-    intentionalClose: false,
 };
 
-const ANSI_COLOR_MAP = {
-    30: "#1b2433",
-    31: "#e06c75",
-    32: "#7bc379",
-    33: "#d7ba7d",
-    34: "#61afef",
-    35: "#c678dd",
-    36: "#56b6c2",
-    37: "#d9e3f0",
-    90: "#5c677d",
-    91: "#ff7b72",
-    92: "#8ddb8c",
-    93: "#f2cc60",
-    94: "#7cc7ff",
-    95: "#d2a8ff",
-    96: "#7ee7f2",
-    97: "#ffffff",
-};
+const ANSI_COLORS = [
+    "#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
+    "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8",
+];
 
-const ANSI_BACKGROUND_MAP = {
-    40: "#1b2433",
-    41: "#742f39",
-    42: "#24442d",
-    43: "#5c4b1e",
-    44: "#233b63",
-    45: "#55325f",
-    46: "#21474d",
-    47: "#d9e3f0",
-    100: "#5c677d",
-    101: "#b24a52",
-    102: "#2f6b3b",
-    103: "#8a6d27",
-    104: "#3f67a8",
-    105: "#7b4f91",
-    106: "#31727b",
-    107: "#ffffff",
-};
+function indexedColor(index) {
+    if (index < 16) {
+        return ANSI_COLORS[index];
+    }
+    if (index < 232) {
+        const levels = [0, 95, 135, 175, 215, 255];
+        const n = index - 16;
+        return `rgb(${levels[Math.floor(n / 36)]}, ${levels[Math.floor(n / 6) % 6]}, ${levels[n % 6]})`;
+    }
+    if (index <= 255) {
+        const gray = 8 + (index - 232) * 10;
+        return `rgb(${gray}, ${gray}, ${gray})`;
+    }
+}
 
 const elements = {
     authView: document.querySelector("#auth-view"),
     consoleView: document.querySelector("#console-view"),
     apiKey: document.querySelector("#api-key"),
     rememberKey: document.querySelector("#remember-key"),
-    unlockButton: document.querySelector("#unlock-button"),
     forgetButton: document.querySelector("#forget-button"),
     authMessage: document.querySelector("#auth-message"),
     consoleStatus: document.querySelector("#console-status"),
     consoleOutput: document.querySelector("#console-output"),
-    consoleMeta: document.querySelector("#console-meta"),
     commandForm: document.querySelector("#command-form"),
     commandInput: document.querySelector("#command-input"),
-    sendCommandButton: document.querySelector("#send-command-button"),
 };
 
-function setUnlocked(unlocked, message) {
+function setUnlocked(unlocked, message = "") {
     state.isUnlocked = unlocked;
-    elements.authView.classList.toggle("hidden", unlocked);
-    elements.consoleView.classList.toggle("hidden", !unlocked);
-    elements.commandInput.disabled = !unlocked;
-    elements.sendCommandButton.disabled = !unlocked;
+    elements.authView.hidden = unlocked;
+    elements.consoleView.hidden = !unlocked;
+    elements.consoleStatus.textContent = "";
     elements.authMessage.textContent = message;
-    elements.authMessage.classList.toggle("error", !unlocked && Boolean(message));
-    setConsoleState(unlocked ? "busy" : "disconnected", unlocked ? "Connecting..." : "Waiting for authentication");
-}
-
-function setConsoleMeta(text) {
-    elements.consoleMeta.textContent = text;
-}
-
-function setConsoleState(state, text) {
-    elements.consoleStatus.classList.toggle("ok", state === "connected");
-    elements.consoleStatus.classList.toggle("busy", state === "busy");
-    setConsoleMeta(text);
+    elements.authMessage.classList.toggle("error", Boolean(message));
+    (unlocked ? elements.commandInput : elements.apiKey).focus();
 }
 
 function formatDroppedMessage(baseIndex, previousIndex) {
@@ -99,107 +66,94 @@ function escapeHtml(text) {
         .replaceAll("'", "&#39;");
 }
 
-function styleToCss(style) {
-    const css = [];
-    if (style.foreground) {
-        css.push(`color: ${style.foreground}`);
+function applyAnsiCodes(style, codes) {
+    for (let i = 0; i < codes.length; i++) {
+        const code = codes[i];
+        if (code === 0) {
+            style = {};
+        } else if (code === 1 || code === 22) {
+            style.bold = code === 1;
+        } else if (code === 3 || code === 23) {
+            style.italic = code === 3;
+        } else if (code === 39 || code === 49) {
+            style[code === 39 ? "foreground" : "background"] = null;
+        } else if (code === 38 || code === 48) {
+            // Consume the entire color sequence, including channels that resemble SGR commands.
+            const key = code === 38 ? "foreground" : "background";
+            const mode = codes[++i];
+            if (mode === 2) {
+                const rgb = codes.slice(i + 1, i + 4);
+                if (rgb.length === 3 && rgb.every(value => value <= 255)) {
+                    style[key] = `rgb(${rgb.join(", ")})`;
+                }
+                i += 3;
+            } else if (mode === 5) {
+                style[key] = indexedColor(codes[++i]);
+            }
+        } else if (code >= 30 && code <= 37) {
+            style.foreground = ANSI_COLORS[code - 30];
+        } else if (code >= 40 && code <= 47) {
+            style.background = ANSI_COLORS[code - 40];
+        } else if (code >= 90 && code <= 97) {
+            style.foreground = ANSI_COLORS[8 + code - 90];
+        } else if (code >= 100 && code <= 107) {
+            style.background = ANSI_COLORS[8 + code - 100];
+        }
     }
-    if (style.background) {
-        css.push(`background-color: ${style.background}`);
-    }
-    return css.join("; ");
+    return style;
 }
 
-function applyAnsiCode(style, code) {
-    if (code === 0) {
-        style.bold = false;
-        style.foreground = null;
-        style.background = null;
-        return;
-    }
-    if (code === 1) {
-        style.bold = true;
-        return;
-    }
-    if (code === 22) {
-        style.bold = false;
-        return;
-    }
-    if (code === 39) {
-        style.foreground = null;
-        return;
-    }
-    if (code === 49) {
-        style.background = null;
-        return;
-    }
-    if (ANSI_COLOR_MAP[code]) {
-        style.foreground = ANSI_COLOR_MAP[code];
-        return;
-    }
-    if (ANSI_BACKGROUND_MAP[code]) {
-        style.background = ANSI_BACKGROUND_MAP[code];
-    }
+function renderChunk(text, style) {
+    const css = [];
+    if (style.bold) css.push("font-weight: bold");
+    if (style.italic) css.push("font-style: italic");
+    if (style.foreground) css.push(`color: ${style.foreground}`);
+    if (style.background) css.push(`background-color: ${style.background}`);
+    const escaped = escapeHtml(text);
+    return css.length && text ? `<span style="${css.join("; ")}">${escaped}</span>` : escaped;
 }
 
 function renderAnsiToHtml(text) {
-    const ansiRegex = /\u001b\[([0-9;]*)m/g;
-    const style = { bold: false, foreground: null, background: null };
+    let style = {};
     let html = "";
     let lastIndex = 0;
-    let match;
-
-    while ((match = ansiRegex.exec(text)) !== null) {
-        const chunk = text.slice(lastIndex, match.index);
-        if (chunk) {
-            const classes = style.bold ? ' class="ansi-bold"' : "";
-            const inlineStyle = styleToCss(style);
-            const styleAttr = inlineStyle ? ` style="${inlineStyle}"` : "";
-            html += `<span${classes}${styleAttr}>${escapeHtml(chunk)}</span>`;
-        }
-        const codes = match[1] === "" ? [0] : match[1].split(";").map(value => Number.parseInt(value, 10) || 0);
-        for (const code of codes) {
-            applyAnsiCode(style, code);
-        }
-        lastIndex = ansiRegex.lastIndex;
+    for (const match of text.matchAll(/\u001b\[([0-9;]*)m/g)) {
+        html += renderChunk(text.slice(lastIndex, match.index), style);
+        style = applyAnsiCodes(style, match[1].split(";").map(Number));
+        lastIndex = match.index + match[0].length;
     }
-
-    const remainder = text.slice(lastIndex);
-    if (remainder) {
-        const classes = style.bold ? ' class="ansi-bold"' : "";
-        const inlineStyle = styleToCss(style);
-        const styleAttr = inlineStyle ? ` style="${inlineStyle}"` : "";
-        html += `<span${classes}${styleAttr}>${escapeHtml(remainder)}</span>`;
-    }
-
-    return html;
+    return html + renderChunk(text.slice(lastIndex), style);
 }
+
+let followOutput = true;
+
+elements.consoleOutput.addEventListener("scroll", () => {
+    const output = elements.consoleOutput;
+    followOutput = output.scrollHeight - output.scrollTop - output.clientHeight < 16;
+});
+
+function scrollToPrompt() {
+    followOutput = true;
+    elements.consoleOutput.scrollTop = elements.consoleOutput.scrollHeight;
+}
+
+window.addEventListener("resize", () => {
+    if (followOutput) {
+        scrollToPrompt();
+    }
+});
 
 function appendConsole(text) {
-    if (!text) {
-        return;
-    }
-    const shouldStickToBottom = Math.abs(
-        elements.consoleOutput.scrollHeight -
-        elements.consoleOutput.scrollTop -
-        elements.consoleOutput.clientHeight
-    ) < 16;
     elements.consoleOutput.insertAdjacentHTML("beforeend", renderAnsiToHtml(text));
-    if (shouldStickToBottom) {
-        elements.consoleOutput.scrollTop = elements.consoleOutput.scrollHeight;
+    if (followOutput) {
+        scrollToPrompt();
     }
-}
-
-function replaceConsole(text) {
-    elements.consoleOutput.innerHTML = renderAnsiToHtml(text);
-    elements.consoleOutput.scrollTop = elements.consoleOutput.scrollHeight;
 }
 
 function syncConsoleFromPayload(payload) {
     state.nextLogIndex = payload.nextIndex;
     const prefix = payload.baseIndex > 0 ? formatDroppedMessage(payload.baseIndex, 0) : "";
-    replaceConsole(payload.lines.length > 0 ? `${prefix}${payload.lines.join("")}` : "Connected\n");
-    setConsoleState("connected", "Connected");
+    elements.consoleOutput.innerHTML = renderAnsiToHtml(prefix + payload.lines.join(""));
 }
 
 function appendLogsFromPayload(payload) {
@@ -225,23 +179,23 @@ function closeSocket() {
         state.reconnectHandle = null;
     }
     if (state.socket !== null) {
-        state.intentionalClose = true;
         state.socket.close();
         state.socket = null;
     }
 }
 
 function scheduleReconnect() {
-    if (state.reconnectHandle !== null || state.intentionalClose) {
+    elements.consoleStatus.textContent = "Reconnecting…";
+    if (state.reconnectHandle !== null) {
         return;
     }
     state.reconnectHandle = window.setTimeout(() => {
         state.reconnectHandle = null;
-        connectWebSocket(true);
+        connectWebSocket();
     }, RECONNECT_DELAY_MS);
 }
 
-function handleServerMessage(event, reconnecting) {
+function handleServerMessage(event) {
     let payload;
     try {
         payload = JSON.parse(event.data);
@@ -252,10 +206,8 @@ function handleServerMessage(event, reconnecting) {
 
     if (payload.type === "snapshot") {
         syncConsoleFromPayload(payload);
-        setUnlocked(true, "Auth token accepted. Console unlocked.");
-        setConsoleState("connected", reconnecting ? "Reconnected" : "Connected");
-        elements.consoleOutput.scrollTop = elements.consoleOutput.scrollHeight;
-        elements.commandInput.focus();
+        setUnlocked(true);
+        scrollToPrompt();
         if (elements.rememberKey.checked) {
             window.localStorage.setItem(STORAGE_KEY, state.apiKey);
         } else {
@@ -272,14 +224,13 @@ function handleServerMessage(event, reconnecting) {
     }
 }
 
-function connectWebSocket(reconnecting = false) {
-    state.intentionalClose = false;
+function connectWebSocket() {
     const socket = new WebSocket(websocketUrl());
     state.socket = socket;
 
     socket.addEventListener("message", event => {
         if (state.socket === socket) {
-            handleServerMessage(event, reconnecting);
+            handleServerMessage(event);
         }
     });
 
@@ -288,27 +239,17 @@ function connectWebSocket(reconnecting = false) {
             return;
         }
         state.socket = null;
-        if (state.intentionalClose) {
-            return;
-        }
         if (!state.isUnlocked) {
             state.apiKey = "";
-            replaceConsole("Enter a valid auth token to unlock.");
             setUnlocked(false, "Connection rejected. Check the auth token and server availability.");
             return;
         }
-        setConsoleState("busy", "Connection lost. Retrying...");
         scheduleReconnect();
-    });
-
-    socket.addEventListener("error", () => {
-        if (state.socket === socket && state.isUnlocked) {
-            setConsoleState("busy", "Connection error. Retrying...");
-        }
     });
 }
 
-function unlock() {
+function unlock(event) {
+    event.preventDefault();
     const apiKey = elements.apiKey.value.trim();
     if (!apiKey) {
         setUnlocked(false, "Enter an auth token.");
@@ -318,8 +259,6 @@ function unlock() {
     state.apiKey = apiKey;
     state.nextLogIndex = 0;
     closeSocket();
-    state.intentionalClose = false;
-    replaceConsole("Connecting...\n");
     elements.authMessage.textContent = "Connecting...";
     elements.authMessage.classList.remove("error");
     connectWebSocket();
@@ -332,8 +271,8 @@ function forgetKey() {
     elements.apiKey.value = "";
     elements.rememberKey.checked = false;
     window.localStorage.removeItem(STORAGE_KEY);
-    replaceConsole("Enter a valid API key to unlock access.");
-    setUnlocked(false, "Stored API key cleared.");
+    elements.forgetButton.hidden = true;
+    setUnlocked(false);
 }
 
 function sendCommand(event) {
@@ -347,11 +286,17 @@ function sendCommand(event) {
         return;
     }
 
-    elements.sendCommandButton.disabled = true;
     const requestId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
     state.socket.send(JSON.stringify({ type: "command", requestId, command }));
+    if (commandHistory.at(-1) !== command) {
+        commandHistory.push(command);
+        if (commandHistory.length > 100) {
+            commandHistory.shift();
+        }
+    }
+    historyIndex = commandHistory.length;
     elements.commandInput.value = "";
-    elements.sendCommandButton.disabled = false;
+    scrollToPrompt();
 }
 
 function loadStoredKey() {
@@ -359,18 +304,37 @@ function loadStoredKey() {
     if (!storedKey) {
         return;
     }
+    elements.forgetButton.hidden = false;
     elements.apiKey.value = storedKey;
     elements.rememberKey.checked = true;
 }
 
-elements.unlockButton.addEventListener("click", unlock);
 elements.forgetButton.addEventListener("click", forgetKey);
 elements.commandForm.addEventListener("submit", sendCommand);
-elements.apiKey.addEventListener("keydown", event => {
-    if (event.key === "Enter") {
-        unlock();
+elements.authView.addEventListener("submit", unlock);
+elements.consoleView.addEventListener("click", () => {
+    if (window.getSelection().isCollapsed) {
+        elements.commandInput.focus();
     }
 });
 
+const commandHistory = [];
+let historyIndex = 0;
+let draft = "";
+
+elements.commandInput.addEventListener("keydown", event => {
+    if (event.isComposing || !["ArrowUp", "ArrowDown"].includes(event.key)) {
+        return;
+    }
+    event.preventDefault();
+    const input = elements.commandInput;
+    if (historyIndex === commandHistory.length) {
+        draft = input.value;
+    }
+    const step = event.key === "ArrowUp" ? -1 : 1;
+    historyIndex = Math.max(0, Math.min(commandHistory.length, historyIndex + step));
+    input.value = commandHistory[historyIndex] ?? draft;
+    input.setSelectionRange(input.value.length, input.value.length);
+});
+
 loadStoredKey();
-setUnlocked(false, "Enter Auth Token");
